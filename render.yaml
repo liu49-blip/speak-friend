@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: speak-friend
+    env: node
+    region: singapore
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: DASHSCOPE_API_KEY
+        sync: false

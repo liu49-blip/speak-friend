@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Speak Friend — 口语聊天</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="app">
+
+  <header class="topbar">
+    <h1>Speak Friend <span class="sub">口语聊天</span></h1>
+    <p id="modeBadge" class="mode-badge">MOCK 模式 · 演示版（没有接真模型）</p>
+  </header>
+
+  <!-- 开始页 -->
+  <section id="homeView" class="view">
+    <p class="intro">Tap the big button and talk.<br>点大按钮，开始聊天。</p>
+    <button id="startBtn" class="big-btn">▶ Start Talking<br><span class="btn-zh">开始聊天</span></button>
+    <p class="hint">AI speaks first. Easy English. No time limit.<br>AI 先开口，说简单英语，聊到尽兴再停。</p>
+
+    <!-- 模型选择：每次使用前可手动选后端（4.2b，用户 2026-12-08 决定；最后留 3 个，免费分拆带风险提示） -->
+    <div class="backend-picker" id="backendPicker">
+      <p class="backend-title">Choose a model 选择模型</p>
+      <label class="backend-option">
+        <input type="radio" name="backend" value="qwen-split" checked>
+        <span class="backend-name">Qwen 分拆 <span class="backend-tag">默认</span></span>
+        <span class="backend-note">Qwen-Flash + Fun-ASR + CosyVoice，北京节点；免费额度用完后 10 分钟约 ¥0.4–0.5；国内直连不用 VPN；需要 DashScope Key。</span>
+      </label>
+      <label class="backend-option">
+        <input type="radio" name="backend" value="gemini-live">
+        <span class="backend-name">Gemini Live <span class="backend-tag">需 VPN</span></span>
+        <span class="backend-note">Gemini 4 Live；免费档 65k token/分钟，付费约 $0.023/分钟；需要 VPN + Google 账号；免费档内容会被用来改进 Google 产品，限额不保证。</span>
+      </label>
+      <label class="backend-option risk">
+        <input type="radio" name="backend" value="free-split">
+        <span class="backend-name">免费分拆 <span class="backend-tag risk-tag">需 VPN · 有风险</span></span>
+        <span class="backend-note">Groq Whisper 免费（每天 2000 次、每天 8 小时音频）+ Gemini Flash-Lite 免费档 + Edge TTS 免费；每天用一次约 ¥0；需要 VPN + Groq / Gemini Key。</span>
+        <span class="risk-warning">⚠ 风险提示：Edge TTS 是非官方免费接口，无保障、可能限流或随时变动；免费档限额不保证，内容可能被用于改进产品；需 VPN，断线就用不了。</span>
+      </label>
+      <p class="backend-hint">选好后点“开始聊天”就用这个后端；下次打开会记住上次的选择。</p>
+    </div>
+
+    <button id="viewBookBtn" class="link-btn">📖 My Error Book 错题本</button>
+  </section>
+
+  <!-- 聊天页 -->
+  <section id="chatView" class="view hidden">
+    <p id="backendBadge" class="backend-badge">后端：Qwen 分拆</p>
+    <p id="mockBackendNote" class="mock-note">MOCK 模式：只演示流程，不调真模型。</p>
+    <div id="transcript" class="transcript" aria-live="polite"></div>
+    <p id="listeningHint" class="listening-hint"></p>
+    <div class="chat-controls">
+      <button id="micBtn" class="mic-btn">🎤 Speak 说话</button>
+      <input id="textInput" type="text" placeholder="Type in English… 打字也可以" autocomplete="off">
+      <button id="sendBtn" class="send-btn">Send 发送</button>
+    </div>
+    <button id="endBtn" class="end-btn">End Chat 结束聊天</button>
+  </section>
+
+  <!-- 总结页 -->
+  <section id="summaryView" class="view hidden">
+    <h2>Today's Summary 今天的总结</h2>
+    <p class="summary-note">Only your most common mistakes (up to 5).<br>只总结你最常犯的几个错（最多 5 个）。</p>
+    <div id="summaryList"></div>
+    <div class="summary-actions">
+      <button id="againBtn" class="big-btn small">↻ Chat Again 再聊一次</button>
+      <button id="bookBtn2" class="link-btn">📖 My Error Book 错题本</button>
+      <button id="homeBtn" class="link-btn">← Home 回首页</button>
+    </div>
+  </section>
+
+  <!-- 错题本页 -->
+  <section id="bookView" class="view hidden">
+    <h2>My Error Book 错题本</h2>
+    <p class="summary-note">Your past mistakes. Practice again tomorrow.<br>以前的错都在这里，明天再练。</p>
+    <div id="bookList"></div>
+    <p id="bookPracticeNote" class="summary-note"></p>
+    <div class="summary-actions">
+      <button id="practiceBtn" class="big-btn small">✏️ Practice My Errors 练错题</button>
+      <button id="clearBookBtn" class="link-btn danger">Clear 清空错题本</button>
+      <button id="bookBackBtn" class="link-btn">← Back 返回</button>
+    </div>
+  </section>
+
+  <!-- 练错题页 -->
+  <section id="practiceView" class="view hidden">
+    <h2>Practice My Errors 练错题</h2>
+    <p class="summary-note">Say the sentence with the correct word. 用正确的词说一遍。</p>
+    <div id="practiceTranscript" class="transcript" aria-live="polite"></div>
+    <p id="practiceHint" class="listening-hint"></p>
+    <div class="chat-controls">
+      <button id="practiceMicBtn" class="mic-btn">🎤 Speak 说话</button>
+      <input id="practiceInput" type="text" placeholder="Type the sentence… 打字也可以" autocomplete="off">
+      <button id="practiceSendBtn" class="send-btn">Send 发送</button>
+    </div>
+    <button id="practiceEndBtn" class="end-btn">End Practice 结束练习</button>
+  </section>
+
+</main>
+<script src="app.js"></script>
+</body>
+</html>
