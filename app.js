@@ -21,15 +21,18 @@
   var BACKENDS = {
     'qwen-split': {
       short: 'Qwen 分拆',
-      mockNote: 'MOCK 模式：只演示流程，不调真模型。真接时走 Qwen-Flash + Fun-ASR + CosyVoice（北京）。'
+      mockNote: 'MOCK 模式：只演示流程，不调真模型。真接时走 Qwen-Flash + Fun-ASR + CosyVoice（北京）。',
+      liveNote: 'LIVE 模式：正在用真模型 Qwen-Flash（北京）聊天和总结。'
     },
     'gemini-live': {
       short: 'Gemini Live（需 VPN）',
-      mockNote: 'MOCK 模式：只演示流程，不调真模型。真接时走 Gemini 4 Live，需要 VPN + Google 账号。'
+      mockNote: 'MOCK 模式：只演示流程，不调真模型。真接时走 Gemini 4 Live，需要 VPN + Google 账号。',
+      liveNote: '未接通：Gemini Live 还没连上，真模型用不了。请用 Qwen 分拆。'
     },
     'free-split': {
       short: '免费分拆（需 VPN）',
-      mockNote: 'MOCK 模式：只演示流程，不调真模型。真接时走 Groq Whisper + Gemini Flash-Lite + Edge TTS。⚠ 风险提示：Edge TTS 是非官方免费接口，无保障、可能限流或随时变动；免费档限额不保证，内容可能被用于改进产品；需 VPN，断线就用不了。'
+      mockNote: 'MOCK 模式：只演示流程，不调真模型。真接时走 Groq Whisper + Gemini Flash-Lite + Edge TTS。⚠ 风险提示：Edge TTS 是非官方免费接口，无保障、可能限流或随时变动；免费档限额不保证，内容可能被用于改进产品；需 VPN，断线就用不了。',
+      liveNote: '未接通：免费分拆还没连上，真模型用不了。请用 Qwen 分拆。'
     }
   };
   var DEFAULT_BACKEND = 'qwen-split';
@@ -47,7 +50,9 @@
     var badge = $('backendBadge');
     if (badge) badge.textContent = '后端：' + BACKENDS[selectedBackend].short;
     var note = $('mockBackendNote');
-    if (note) note.textContent = BACKENDS[selectedBackend].mockNote;
+    // LIVE 时显示真模型提示；只有真正的 mock 模式才显示 MOCK 提示
+    // （2026-12-08 修：以前 liveMode 下也一直显示 mockNote）。
+    if (note) note.textContent = liveMode ? BACKENDS[selectedBackend].liveNote : BACKENDS[selectedBackend].mockNote;
     var radios = document.querySelectorAll('input[name="backend"]');
     radios.forEach(function (r) { r.checked = (r.value === selectedBackend); });
   }
@@ -618,6 +623,7 @@
       var badge = $('modeBadge');
       badge.textContent = 'LIVE 模式 · 已接 DashScope';
       badge.classList.add('live');
+      updateBackendUI(); // 刷新聊天页的后端提示，别再显示 MOCK
     }
   }).catch(function () { /* opened as a plain file: stay in mock mode */ });
 })();
