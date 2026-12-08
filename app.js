@@ -721,6 +721,38 @@
   });
   updateBackendUI();
 
+  // ---- PWA: service worker + install button (added 2026-12-08) ----
+  // Register only over http(s): opening the file directly (file:// mock)
+  // or the single-file mock has no service worker. The worker caches
+  // only the app shell; /api/* always goes to the network.
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.protocol === 'http:')) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/sw.js').catch(function () { /* offline shell is nice-to-have */ });
+    });
+  }
+  // Chrome/Android fires beforeinstallprompt when the app is installable;
+  // show the install button only then. Tapping it shows the system
+  // install prompt. iOS Safari has no such event — install from
+  // Share → Add to Home Screen instead (see V1-OPEN.md).
+  var installBtn = $('installBtn');
+  var deferredPrompt = null;
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    deferredPrompt = e;
+    if (installBtn) installBtn.classList.remove('hidden');
+  });
+  if (installBtn) {
+    installBtn.addEventListener('click', function () {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      deferredPrompt.userChoice.then(function () { deferredPrompt = null; installBtn.classList.add('hidden'); }).catch(function () {});
+    });
+  }
+  window.addEventListener('appinstalled', function () {
+    deferredPrompt = null;
+    if (installBtn) installBtn.classList.add('hidden');
+  });
+
   // ---- Server mode check (does not block mock use) ----
   fetch('/api/status').then(function (r) { return r.json(); }).then(function (data) {
     if (data && data.configured) {

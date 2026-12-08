@@ -104,7 +104,14 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json',
 };
+
+// PWA icons (2026-12-08): the GitHub snapshot push only accepts UTF-8
+// text, so the PNG bytes live as base64 in icons-data.js (generated from
+// icons/*.png by make-icons.py) and are served here at /icons/<name>.
+const { ICONS } = require('./icons-data.js');
 
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
@@ -518,10 +525,25 @@ const server = http.createServer(async (req, res) => {
     fs.createReadStream(path.join(__dirname, 'index.html')).pipe(res);
     return;
   }
-  if (req.method === 'GET' && (pathname === '/style.css' || pathname === '/app.js')) {
+  if (req.method === 'GET' && (pathname === '/style.css' || pathname === '/app.js' || pathname === '/sw.js' || pathname === '/manifest.json')) {
     const file = path.join(__dirname, pathname.slice(1));
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'text/plain' });
+    // The manifest must be served as application/manifest+json so the
+    // browser accepts it for installation.
+    const type = pathname === '/manifest.json' ? 'application/manifest+json' : (MIME[path.extname(file)] || 'text/plain');
+    res.writeHead(200, { 'Content-Type': type });
     fs.createReadStream(file).pipe(res);
+    return;
+  }
+  // --- PWA icons: served from the base64 data in icons-data.js ---
+  if (req.method === 'GET' && pathname.indexOf('/icons/') === 0) {
+    const name = pathname.slice('/icons/'.length);
+    if (ICONS[name]) {
+      const buf = Buffer.from(ICONS[name], 'base64');
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': buf.length });
+      res.end(buf);
+      return;
+    }
+    sendJson(res, 404, { error: 'not_found', path: pathname });
     return;
   }
 

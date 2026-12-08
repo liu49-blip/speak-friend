@@ -3,6 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Chat with a friendly AI in easy English. Practice speaking, get gentle corrections and a summary of your mistakes.">
+<meta name="theme-color" content="#2563eb">
+<!-- PWA: install to the phone home screen (added 2026-12-08) -->
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Speak Friend">
 <title>Speak Friend — 口语聊天</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -43,6 +51,8 @@
     </div>
 
     <button id="viewBookBtn" class="link-btn">📖 My Error Book 错题本</button>
+    <!-- PWA install button: only shows when the browser offers installation -->
+    <button id="installBtn" class="link-btn hidden">⬇️ Install App 装到手机主屏幕</button>
   </section>
 
   <!-- 聊天页 -->
