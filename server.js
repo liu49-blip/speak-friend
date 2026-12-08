@@ -9,6 +9,9 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
+const tls = require('tls');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.DASHSCOPE_API_KEY || '';
@@ -81,9 +84,20 @@ function pickBackend(body) {
 }
 const MODELS = {
   chat: 'qwen-flash',            // Qwen-Flash: chat + summary, same cheap model
-  stt: 'fun-asr-realtime',       // Fun-ASR: speech -> text
+  stt: 'fun-asr-realtime',       // Fun-ASR: speech -> text (WebSocket, Beijing)
   tts: 'cosyvoice-v3.5-flash',   // CosyVoice v3.5-flash: text -> speech (Beijing)
 };
+// CosyVoice v3.5-flash has NO system voices: a voice must be created first
+// by voice design / cloning. This one was designed 2026-12-08 (free) via
+// POST /api/v1/services/audio/tts/customization, target_model
+// cosyvoice-v3.5-flash, prompt "friendly young woman, patient English
+// teacher, warm clear standard American accent, speaks slowly and gently".
+// It is a public resource id in the user's account, not a secret. Override
+// with env COSYVOICE_VOICE_ID if a different voice is designed later.
+const TTS_VOICE = process.env.COSYVOICE_VOICE_ID || 'cosyvoice-v3.5-flash-vd-teacher-f9051eeb09854d43a8cf3cad6b0d9bd2';
+const TTS_URL = 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer';
+const ASR_WS_HOST = 'dashscope.aliyuncs.com';
+const ASR_WS_PATH = '/api-ws/v1/inference';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -260,13 +274,239 @@ function mergeSummaryEntries(entries) {
   return merged;
 }
 
-// NOTE on Fun-ASR / CosyVoice (4.3): NOT wired in this step, and not faked.
-// Voice in and out in this prototype are browser-native: the browser sends
-// text (typed, or from SpeechRecognition) and speaks replies with
-// speechSynthesis. Server-side Fun-ASR (WebSocket realtime API) and
-// CosyVoice (WebSocket TTS API) are therefore not on the request path;
-// wiring them is a separate, untested step. /api/chat and /api/summary
-// accept text only.
+// ---------------------------------------------------------------------------
+// Server-side voice (wired 2026-12-08, verified against the live APIs).
+// Fun-ASR fun-asr-realtime (WebSocket) for speech -> text, CosyVoice
+// cosyvoice-v3.5-flash (HTTP) for text -> speech. Both run on the Beijing
+// node with the same DASHSCOPE_API_KEY, server-side only — the browser
+// only sends/receives audio, never the key.
+// Why a hand-rolled WebSocket client (Node built-ins only, still zero
+// dependencies)? The global WebSocket constructor cannot send an
+// Authorization header, and the Fun-ASR endpoint requires one. The client
+// below does a plain TLS connect (tunneled through HTTPS_PROXY when one is
+// set, e.g. in the dev sandbox; direct on Railway), the HTTP Upgrade
+// handshake, masked text/binary frames and ping/pong. Verified 2026-12-08:
+// a 2.88s CosyVoice clip transcribed back as exactly the sentence it spoke.
+// ---------------------------------------------------------------------------
+
+// TLS socket to host:443; via HTTP CONNECT when HTTPS_PROXY is set.
+function connectTlsSocket(host) {
+  return new Promise((resolve, reject) => {
+    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
+    const doTls = (raw) => {
+      const s = tls.connect({ socket: raw, servername: host }, () => resolve(s));
+      s.on('error', reject);
+    };
+    if (!proxy) {
+      const raw = net.connect({ host, port: 443 });
+      raw.on('error', reject);
+      raw.on('connect', () => doTls(raw));
+      return;
+    }
+    let pu;
+    try { pu = new URL(proxy); } catch (e) { reject(e); return; }
+    const raw = net.connect({ host: pu.hostname, port: Number(pu.port) || 3128 });
+    raw.on('error', reject);
+    let buf = Buffer.alloc(0);
+    raw.on('connect', () => {
+      const auth = Buffer.from(decodeURIComponent(pu.username || '') + ':' + decodeURIComponent(pu.password || '')).toString('base64');
+      raw.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
+    });
+    raw.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      const head = buf.subarray(0, idx).toString('utf8');
+      if (!head.includes('200')) { reject(new Error('proxy CONNECT failed: ' + head.split('\r\n')[0])); return; }
+      raw.removeAllListeners('data');
+      if (buf.length > idx + 4) raw.unshift(buf.subarray(idx + 4));
+      doTls(raw);
+    });
+  });
+}
+
+// One masked client WebSocket frame (opcode 1 = text, 2 = binary).
+function wsFrame(opcode, data) {
+  const mask = crypto.randomBytes(4);
+  const len = data.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, 0x80 | len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode; header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode; header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const masked = Buffer.from(data);
+  for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i % 4];
+  return Buffer.concat([header, mask, masked]);
+}
+
+// Speech -> text with Fun-ASR realtime. pcmBuffer is 16 kHz, 16-bit, mono
+// raw PCM (no WAV header). Returns { text, durationSec }.
+// Cost: ¥0.00033/sec, free quota 36,000 sec (10 h) until 2027/03/09.
+async function recognizeSpeech(pcmBuffer) {
+  const taskId = crypto.randomBytes(16).toString('hex');
+  const socket = await connectTlsSocket(ASR_WS_HOST);
+  return new Promise((resolve, reject) => {
+    let handshakeDone = false;
+    let buf = Buffer.alloc(0);
+    let finalText = '';
+    let durationSec = null;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch (e) {}
+      reject(err);
+    };
+    const done = (result) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer);
+      try { socket.end(); } catch (e) {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => fail(new Error('Fun-ASR timed out after 30s')), 30000);
+    socket.on('error', (e) => fail(new Error('Fun-ASR socket error: ' + (e && e.message))));
+    socket.on('close', () => { if (!settled) fail(new Error('Fun-ASR connection closed early')); });
+
+    const handleMessage = (opcode, payload) => {
+      if (opcode === 9) { socket.write(wsFrame(10, payload)); return; } // ping -> pong
+      if (opcode !== 1) return;
+      let msg;
+      try { msg = JSON.parse(payload.toString('utf8')); } catch (e) { return; }
+      const event = msg.header && msg.header.event;
+      if (event === 'task-started') {
+        // Stream the PCM a little faster than real time (20 ms gaps).
+        let off = 0;
+        const sendTimer = setInterval(() => {
+          if (off >= pcmBuffer.length) {
+            clearInterval(sendTimer);
+            socket.write(wsFrame(1, Buffer.from(JSON.stringify({
+              header: { action: 'finish-task', task_id: taskId, streaming: 'duplex' },
+              payload: { input: {} },
+            }))));
+            return;
+          }
+          const end = Math.min(off + 3200, pcmBuffer.length);
+          socket.write(wsFrame(2, pcmBuffer.subarray(off, end)));
+          off = end;
+        }, 20);
+      } else if (event === 'result-generated') {
+        const s = (msg.payload && msg.payload.output && msg.payload.output.sentence) || {};
+        if (s.text) finalText = s.text;
+        if (msg.payload && msg.payload.usage && msg.payload.usage.duration != null) {
+          durationSec = msg.payload.usage.duration;
+        }
+      } else if (event === 'task-finished') {
+        done({ text: (finalText || '').trim(), durationSec });
+      } else if (event === 'task-failed') {
+        fail(new Error('Fun-ASR task failed: ' + ((msg.header && msg.header.error_message) || 'unknown')));
+      }
+    };
+
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!handshakeDone) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        const head = buf.subarray(0, idx).toString('utf8');
+        if (!head.includes('101')) { fail(new Error('Fun-ASR handshake failed: ' + head.split('\r\n')[0])); return; }
+        handshakeDone = true;
+        buf = buf.subarray(idx + 4);
+        socket.write(wsFrame(1, Buffer.from(JSON.stringify({
+          header: { action: 'run-task', task_id: taskId, streaming: 'duplex' },
+          payload: {
+            task_group: 'audio', task: 'asr', function: 'recognition', model: MODELS.stt,
+            parameters: { sample_rate: 16000, format: 'pcm', language_hints: ['en', 'zh'] },
+            input: {},
+          },
+        }))));
+      }
+      // Parse frames (server frames are unmasked; tolerate masked ones).
+      for (;;) {
+        if (buf.length < 2) return;
+        const b0 = buf[0], b1 = buf[1];
+        const opcode = b0 & 0x0f;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2); off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2)); off = 10;
+        }
+        if (b1 & 0x80) off += 4;
+        if (buf.length < off + len) return;
+        const payload = buf.subarray(off, off + len);
+        buf = buf.subarray(off + len);
+        if (opcode === 8) { fail(new Error('Fun-ASR closed the connection')); return; }
+        handleMessage(opcode, payload);
+      }
+    });
+
+    socket.write(
+      `GET ${ASR_WS_PATH} HTTP/1.1\r\n` +
+      `Host: ${ASR_WS_HOST}\r\n` +
+      `Upgrade: websocket\r\n` +
+      `Connection: Upgrade\r\n` +
+      `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\n` +
+      `Sec-WebSocket-Version: 13\r\n` +
+      `Authorization: Bearer ${API_KEY}\r\n` +
+      `\r\n`);
+  });
+}
+
+// Text -> speech with CosyVoice (HTTP, non-streaming). Returns
+// { audio: Buffer (mp3), characters } — the API returns a 24h audio URL,
+// which the server downloads and proxies so the browser stays same-origin.
+// Cost: ¥0.8/10,000 chars, free quota 10,000 chars until 2027/03/09.
+async function synthesizeSpeech(text) {
+  let res;
+  try {
+    res = await fetch(TTS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + API_KEY, 'Connection': 'close' },
+      body: JSON.stringify({
+        model: MODELS.tts,
+        input: { text, voice: TTS_VOICE, format: 'mp3', language_hints: ['en'] },
+      }),
+    });
+  } catch (e) {
+    throw new Error('CosyVoice fetch failed: ' + String((e && e.cause && (e.cause.message || e.cause)) || (e && e.message) || e));
+  }
+  const body = await res.text();
+  if (!res.ok) throw new Error('CosyVoice HTTP ' + res.status + ': ' + body.slice(0, 300));
+  let data;
+  try { data = JSON.parse(body); } catch (e) { throw new Error('CosyVoice returned non-JSON'); }
+  const audioUrl = data.output && data.output.audio && data.output.audio.url;
+  if (!audioUrl) throw new Error('CosyVoice returned no audio URL: ' + body.slice(0, 300));
+  const audioRes = await fetch(audioUrl);
+  if (!audioRes.ok) throw new Error('CosyVoice audio download HTTP ' + audioRes.status);
+  const audio = Buffer.from(await audioRes.arrayBuffer());
+  if (!audio.length) throw new Error('CosyVoice returned empty audio');
+  return { audio, characters: (data.usage && data.usage.characters) || text.length };
+}
+
+// Read a request body as a raw Buffer (for /api/asr audio uploads).
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) { req.destroy(); reject(new Error('body too large')); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -287,7 +527,54 @@ const server = http.createServer(async (req, res) => {
 
   // --- Status: tells the front end whether to use mock or live mode ---
   if (req.method === 'GET' && pathname === '/api/status') {
-    sendJson(res, 200, { mode: CONFIGURED ? 'live' : 'mock', configured: CONFIGURED, backends: BACKENDS, defaultBackend: DEFAULT_BACKEND, backendInfo: BACKEND_INFO });
+    sendJson(res, 200, { mode: CONFIGURED ? 'live' : 'mock', configured: CONFIGURED, backends: BACKENDS, defaultBackend: DEFAULT_BACKEND, backendInfo: BACKEND_INFO, node: process.version, voice: { stt: MODELS.stt, tts: MODELS.tts } });
+    return;
+  }
+
+  // --- ASR: 16 kHz 16-bit mono PCM audio -> text (Fun-ASR, server-side) ---
+  // The browser records PCM with the Web Audio API and POSTs it raw.
+  // Max ~2 MB (~60 s of speech). 503 without a key; 502 on recognition error.
+  if (req.method === 'POST' && pathname === '/api/asr') {
+    if (!CONFIGURED) { notConfigured(res, '/api/asr'); return; }
+    if (pickBackend({ backend: url.searchParams.get('backend') }) !== 'qwen-split') {
+      sendJson(res, 501, { error: 'backend_not_connected', message: 'Voice only works with the Qwen split backend.' });
+      return;
+    }
+    let pcm;
+    try { pcm = await readRawBody(req, 2 * 1024 * 1024); } catch (e) { sendJson(res, 400, { error: 'bad_audio', message: String((e && e.message) || e).slice(0, 200) }); return; }
+    if (!pcm || pcm.length < 3200) { sendJson(res, 400, { error: 'audio_too_short', message: 'Recording too short — please speak for at least a moment.' }); return; }
+    if (pcm.length % 2 !== 0) pcm = pcm.subarray(0, pcm.length - 1);
+    try {
+      const result = await recognizeSpeech(pcm);
+      if (!result.text) { sendJson(res, 502, { error: 'asr_empty', message: 'Could not hear any words. Please try again or type.' }); return; }
+      sendJson(res, 200, { text: result.text, durationSec: result.durationSec });
+    } catch (e) {
+      sendJson(res, 502, { error: 'asr_error', message: String((e && e.message) || e).slice(0, 300) });
+    }
+    return;
+  }
+
+  // --- TTS: text -> spoken audio (CosyVoice, server-side) ---
+  // Returns audio/mpeg bytes. AI replies are 1-2 short sentences, so the
+  // text is capped at 600 chars. 503 without a key; 502 on synthesis error.
+  if (req.method === 'POST' && pathname === '/api/tts') {
+    let body;
+    try { body = await readBody(req); } catch (e) { sendJson(res, 400, { error: 'bad_json' }); return; }
+    if (!CONFIGURED) { notConfigured(res, '/api/tts'); return; }
+    if (pickBackend(body) !== 'qwen-split') {
+      sendJson(res, 501, { error: 'backend_not_connected', message: 'Voice only works with the Qwen split backend.' });
+      return;
+    }
+    const text = String((body && body.text) || '').trim();
+    if (!text) { sendJson(res, 400, { error: 'empty_text' }); return; }
+    if (text.length > 600) { sendJson(res, 400, { error: 'text_too_long', message: 'Text too long for one voice reply.' }); return; }
+    try {
+      const result = await synthesizeSpeech(text);
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': result.audio.length, 'X-TTS-Characters': String(result.characters) });
+      res.end(result.audio);
+    } catch (e) {
+      sendJson(res, 502, { error: 'tts_error', message: String((e && e.message) || e).slice(0, 300) });
+    }
     return;
   }
 
@@ -372,6 +659,6 @@ if (require.main === module) {
   });
 }
 
-// Exported for tests (merge safety net + summary parsing): requiring this
-// file does not start the server.
-module.exports = { parseSummaryEntries, mergeSummaryEntries, pastTenseRuleKey };
+// Exported for tests (merge safety net + summary parsing + voice):
+// requiring this file does not start the server.
+module.exports = { parseSummaryEntries, mergeSummaryEntries, pastTenseRuleKey, recognizeSpeech, synthesizeSpeech, TTS_VOICE };

@@ -105,15 +105,56 @@
     return opening;
   }
 
-  // ---- Voice (browser built-in, no key needed) ----
+  // ---- Voice (live: server CosyVoice; mock: browser built-in) ----
+  // Live mode: AI replies are spoken by CosyVoice on the server
+  // (cosyvoice-v3.5-flash, a designed friendly teacher voice) and played
+  // back as mp3 — a real human-like voice, not the phone's mechanical
+  // speechSynthesis. Mock mode keeps browser speechSynthesis (demo only).
+  var voiceAudio = null; // HTMLAudioElement for CosyVoice mp3
+  var voiceMuted = false;
+
+  function stopVoice() {
+    if (voiceAudio) {
+      try { voiceAudio.pause(); } catch (e) {}
+      try { voiceAudio.removeAttribute('src'); voiceAudio.load(); } catch (e) {}
+    }
+    if ('speechSynthesis' in window) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+  }
+
+  // CosyVoice reads text aloud: strip markdown bold and emoji first.
+  function cleanForTts(text) {
+    return String(text || '')
+      .replace(/\*\*/g, '')
+      .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+      .trim();
+  }
+
   function speak(text) {
-    if (!('speechSynthesis' in window)) return;
-    try {
-      window.speechSynthesis.cancel();
-      var u = new SpeechSynthesisUtterance(text);
-      u.lang = 'en-US'; u.rate = 0.85;
-      window.speechSynthesis.speak(u);
-    } catch (e) { /* voice is nice-to-have; text still shows */ }
+    stopVoice();
+    if (voiceMuted) return;
+    text = cleanForTts(text);
+    if (!text) return;
+    if (liveMode) {
+      fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backend: selectedBackend, text: text })
+      }).then(function (r) {
+        if (!r.ok) throw new Error('tts ' + r.status);
+        return r.blob();
+      }).then(function (blob) {
+        if (!voiceAudio) voiceAudio = new Audio();
+        voiceAudio.src = URL.createObjectURL(blob);
+        voiceAudio.play().catch(function () { /* autoplay blocked: text still shows */ });
+      }).catch(function () { /* voice is nice-to-have; text still shows */ });
+    } else if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        var u = new SpeechSynthesisUtterance(text);
+        u.lang = 'en-US'; u.rate = 0.85;
+        window.speechSynthesis.speak(u);
+      } catch (e) { /* voice is nice-to-have; text still shows */ }
+    }
   }
 
   // ---- Transcript ----
@@ -462,7 +503,7 @@
   });
 
   $('endBtn').addEventListener('click', function () {
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopVoice();
     if (liveMode) {
       // Live summary (4.3, fixed 2026-12-08): send the user's own turns
       // as the candidates, so the summary model sees what was actually
@@ -500,7 +541,7 @@
 
   $('againBtn').addEventListener('click', function () { $('startBtn').click(); });
   $('homeBtn').addEventListener('click', function () {
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopVoice();
     showView('homeView');
   });
   $('bookBackBtn').addEventListener('click', function () { showView(returnTo); });
@@ -524,89 +565,153 @@
     if (e.key === 'Enter') { checkPracticeAnswer($('practiceInput').value); $('practiceInput').value = ''; }
   });
   $('practiceEndBtn').addEventListener('click', function () {
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopVoice();
     practiceActive = false;
     renderBook();
     showView('bookView');
   });
 
-  // ---- Microphone (browser SpeechRecognition; falls back to typing) ----
-  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  var micBtn = $('micBtn');
-  var hint = $('listeningHint');
-  if (!SR) {
-    micBtn.disabled = true;
-    micBtn.textContent = '🎤 Mic not supported 请打字';
-    hint.textContent = 'This browser cannot listen. Please type. 这个浏览器不能听，请打字。';
-  } else {
-    var listening = false;
-    micBtn.addEventListener('click', function () {
-      if (listening) return; // already listening — ignore the second tap
-      listening = true;
-      var recError = false;
-      var rec = new SR();
-      rec.lang = 'en-US'; rec.interimResults = false; rec.maxAlternatives = 1;
-      micBtn.classList.add('listening');
-      micBtn.textContent = '🔴 Listening… 说吧';
-      hint.textContent = 'Listening… 正在听，请说话';
-      rec.onresult = function (ev) {
-        var text = ev.results[0][0].transcript;
-        hint.textContent = '';
-        sendUserText(text);
-      };
-      rec.onerror = function () { recError = true; hint.textContent = 'Did not hear you. Please try again or type. 没听清，再试一次或打字。'; };
-      rec.onend = function () {
-        listening = false;
-        micBtn.classList.remove('listening');
-        micBtn.textContent = '🎤 Speak 说话';
-        // onend also fires after an error — do not wipe the error message.
-        if (!recError) hint.textContent = '';
-      };
-      try { rec.start(); } catch (e) {
-        listening = false;
-        micBtn.classList.remove('listening');
-        micBtn.textContent = '🎤 Speak 说话';
-        hint.textContent = 'Mic failed. Please type. 麦克风失败，请打字。';
+  // ---- Microphone: record 16 kHz mono PCM -> /api/asr (live) ----
+  // Phone browsers often have no SpeechRecognition at all (that is why
+  // voice input did not work on the user's phone), so in live mode we do
+  // NOT rely on it: we capture raw audio with the Web Audio API, resample
+  // to 16 kHz in JS and POST the PCM to the server, where Fun-ASR turns it
+  // into text. ScriptProcessor is deprecated but works in every phone
+  // WebView. Tap once to start, tap again to stop (auto-stop at 30 s).
+  // Mock mode keeps the old browser SpeechRecognition (demo only).
+  function makeRecorder(btn, hintEl, onText) {
+    var rec = null; // { stream, ctx, proc, samples, timer }
+    function setBtn(recording) {
+      btn.classList.toggle('listening', recording);
+      btn.textContent = recording ? '🔴 Stop 停止' : '🎤 Speak 说话';
+    }
+    function stopAndSend() {
+      var r = rec; rec = null;
+      if (!r) return;
+      try { clearTimeout(r.timer); } catch (e) {}
+      try { r.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+      try { r.proc.disconnect(); } catch (e) {}
+      try { r.ctx.close(); } catch (e) {}
+      setBtn(false);
+      if (!r.samples.length) {
+        hintEl.textContent = 'Too short. Please try again or type. 太短了，再试一次或打字。';
+        return;
       }
-    });
+      hintEl.textContent = 'Heard you, thinking… 听到了，正在转文字…';
+      var pcm = new Int16Array(r.samples);
+      fetch('/api/asr?backend=' + encodeURIComponent(selectedBackend), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: pcm.buffer
+      }).then(function (res) { return res.json(); }).then(function (data) {
+        if (data && data.text) { hintEl.textContent = ''; onText(data.text); }
+        else { hintEl.textContent = 'Did not hear you. Please try again or type. 没听清，再试一次或打字。'; }
+      }).catch(function () {
+        hintEl.textContent = 'Voice failed. Please type. 语音失败，请打字。';
+      });
+    }
+    function start() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        hintEl.textContent = 'This browser cannot use the mic. Please type. 这个浏览器不能用麦克风，请打字。';
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).then(function (stream) {
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        var ctx = new Ctx({ sampleRate: 16000 });
+        var src = ctx.createMediaStreamSource(stream);
+        var proc = ctx.createScriptProcessor(4096, 1, 1);
+        var samples = [];
+        var inRate = ctx.sampleRate || 16000;
+        var step = inRate / 16000;
+        var srcPos = 0;
+        proc.onaudioprocess = function (ev) {
+          var input = ev.inputBuffer.getChannelData(0);
+          while (srcPos < input.length) {
+            var i0 = Math.floor(srcPos);
+            var i1 = Math.min(i0 + 1, input.length - 1);
+            var frac = srcPos - i0;
+            var v = input[i0] * (1 - frac) + input[i1] * frac;
+            var s = Math.max(-1, Math.min(1, v));
+            samples.push(s < 0 ? s * 0x8000 : s * 0x7FFF);
+            srcPos += step;
+          }
+          srcPos -= input.length;
+        };
+        // ScriptProcessor only runs when connected; a zero-gain node
+        // keeps it silent (no feedback into the mic).
+        var silent = ctx.createGain();
+        silent.gain.value = 0;
+        src.connect(proc);
+        proc.connect(silent);
+        silent.connect(ctx.destination);
+        rec = { stream: stream, ctx: ctx, proc: proc, samples: samples, timer: setTimeout(stopAndSend, 30000) };
+        setBtn(true);
+        hintEl.textContent = 'Recording… 正在录音，再点一次结束';
+      }).catch(function () {
+        hintEl.textContent = 'Mic blocked. Please allow it or type. 麦克风被拦了，请允许或打字。';
+      });
+    }
+    return { toggle: function () { if (rec) stopAndSend(); else start(); } };
   }
 
-  // ---- Practice microphone (5.3, same browser speech recognition) ----
+  // Browser SpeechRecognition, mock mode only (desktop demo).
+  function startBrowserRecognition(btn, hintEl, onText) {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      hintEl.textContent = 'This browser cannot listen. Please type. 这个浏览器不能听，请打字。';
+      return;
+    }
+    var recError = false;
+    var rec = new SR();
+    rec.lang = 'en-US'; rec.interimResults = false; rec.maxAlternatives = 1;
+    btn.classList.add('listening');
+    btn.textContent = '🔴 Listening… 说吧';
+    hintEl.textContent = 'Listening… 正在听，请说话';
+    rec.onresult = function (ev) {
+      var text = ev.results[0][0].transcript;
+      hintEl.textContent = '';
+      onText(text);
+    };
+    rec.onerror = function () { recError = true; hintEl.textContent = 'Did not hear you. Please try again or type. 没听清，再试一次或打字。'; };
+    rec.onend = function () {
+      btn.classList.remove('listening');
+      btn.textContent = '🎤 Speak 说话';
+      // onend also fires after an error — do not wipe the error message.
+      if (!recError) hintEl.textContent = '';
+    };
+    try { rec.start(); } catch (e) {
+      btn.classList.remove('listening');
+      btn.textContent = '🎤 Speak 说话';
+      hintEl.textContent = 'Mic failed. Please type. 麦克风失败，请打字。';
+    }
+  }
+
+  // ---- Chat microphone ----
+  var micBtn = $('micBtn');
+  var hint = $('listeningHint');
+  var chatRecorder = makeRecorder(micBtn, hint, function (text) { sendUserText(text); });
+  micBtn.addEventListener('click', function () {
+    if (liveMode) chatRecorder.toggle();
+    else startBrowserRecognition(micBtn, hint, function (text) { sendUserText(text); });
+  });
+
+  // ---- Practice microphone (same recorder; mock mode uses SpeechRecognition) ----
   var practiceMicBtn = $('practiceMicBtn');
   var practiceHint = $('practiceHint');
-  if (!SR) {
-    practiceMicBtn.disabled = true;
-    practiceMicBtn.textContent = '🎤 Mic not supported 请打字';
-    practiceHint.textContent = 'This browser cannot listen. Please type. 这个浏览器不能听，请打字。';
-  } else {
-    var practiceListening = false;
-    practiceMicBtn.addEventListener('click', function () {
-      if (practiceListening || !practiceActive) return;
-      practiceListening = true;
-      var recError = false;
-      var rec = new SR();
-      rec.lang = 'en-US'; rec.interimResults = false; rec.maxAlternatives = 1;
-      practiceMicBtn.classList.add('listening');
-      practiceMicBtn.textContent = '🔴 Listening… 说吧';
-      practiceHint.textContent = 'Listening… 正在听，请说话';
-      rec.onresult = function (ev) {
-        var text = ev.results[0][0].transcript;
-        practiceHint.textContent = '';
-        checkPracticeAnswer(text);
-      };
-      rec.onerror = function () { recError = true; practiceHint.textContent = 'Did not hear you. Please try again or type. 没听清，再试一次或打字。'; };
-      rec.onend = function () {
-        practiceListening = false;
-        practiceMicBtn.classList.remove('listening');
-        practiceMicBtn.textContent = '🎤 Speak 说话';
-        if (!recError) practiceHint.textContent = '';
-      };
-      try { rec.start(); } catch (e) {
-        practiceListening = false;
-        practiceMicBtn.classList.remove('listening');
-        practiceMicBtn.textContent = '🎤 Speak 说话';
-        practiceHint.textContent = 'Mic failed. Please type. 麦克风失败，请打字。';
-      }
+  var practiceRecorder = makeRecorder(practiceMicBtn, practiceHint, function (text) { checkPracticeAnswer(text); });
+  practiceMicBtn.addEventListener('click', function () {
+    if (!practiceActive) return;
+    if (liveMode) practiceRecorder.toggle();
+    else startBrowserRecognition(practiceMicBtn, practiceHint, function (text) { checkPracticeAnswer(text); });
+  });
+
+  // ---- Mute toggle (stops the current voice and silences the next ones) ----
+  var muteBtn = $('muteBtn');
+  if (muteBtn) {
+    muteBtn.addEventListener('click', function () {
+      voiceMuted = !voiceMuted;
+      if (voiceMuted) stopVoice();
+      muteBtn.textContent = voiceMuted ? '🔇 声音：关' : '🔊 声音：开';
     });
   }
 
